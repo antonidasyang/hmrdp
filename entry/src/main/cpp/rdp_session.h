@@ -23,6 +23,7 @@ enum class SessionState : int32_t {
     Connecting = 0,
     Connected = 1,
     Disconnected = 2,
+    Reconnecting = 3, // 网络中断，正在自动重连（message = 第几次尝试）；成功后回 Connected("reconnected")
 };
 
 struct SessionConfig {
@@ -119,6 +120,9 @@ public:
     // 触控板模式手指不在指针处，远端又不把光标画进画面（RDP 光标走单独的 pointer
     // 更新），不在本地合成就不知道指针在哪。开启后 PresentFrame 把当前形状叠在帧上。
     void SetCursorOverlay(bool on); // 任意线程
+    // 是否要远端推送画面（任意线程）：切到后台时关掉省流量，回前台时打开并让远端整屏重绘。
+    // 回前台这一下同时是一次写操作——连接在后台已经死掉的话能立刻暴露出来、触发自动重连
+    void SetDisplayUpdates(bool allow);
     // 指针当前所在的远端桌面坐标（本地输入与远端 SetPosition 共同维护）
     void GetCursorPos(uint32_t& x, uint32_t& y) const
     {
@@ -148,6 +152,7 @@ public:
     // 整帧拷贝互斥，否则动态分辨率切换时读已释放内存闪退
     bool ResizeGdi(uint32_t w, uint32_t h);
     void NotifyState(SessionState state, const char* message);
+    bool StopRequested() const; // 用户是否已请求断开（任意线程）
     // RDP 线程调用：通知 UI 并阻塞等待决策（0 拒绝 / 1 永久接受 / 2 本次接受）
     uint32_t RequestCertDecision(const CertInfo& info);
     // 任意线程调用：投递用户决策
@@ -183,6 +188,9 @@ private:
     void PushInput(const InputEvent& event);
     void DrainInput();
     bool MapToDesktop(float sx, float sy, uint16_t& dx, uint16_t& dy);
+    void ApplyOutputIfPending();        // RDP 线程：把 SetDisplayUpdates 的请求发给远端
+    bool RunEventLoop();                // RDP 线程：事件循环；返回 true = 用户主动停止
+    bool TryAutoReconnect();            // RDP 线程：网络中断后自动重连，成功返回 true
     void SendResizeIfPending();         // RDP 线程：有待定尺寸则经 disp 下发布局
     void AdvertiseClipboardIfPending(); // RDP 线程：本地剪贴板有更新则广告格式
     // 把当前指针形状 alpha 混合到已拷贝好的输出缓冲上（PresentFrame 内、windowMutex_ 已持有）
@@ -200,6 +208,8 @@ private:
 
     std::thread thread_;
     std::atomic<bool> running_{ false };
+    std::atomic<bool> outputPending_{ false };
+    std::atomic<bool> outputAllow_{ true };
 
     std::mutex windowMutex_;
     OHNativeWindow* window_ = nullptr;

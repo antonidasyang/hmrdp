@@ -161,6 +161,8 @@ function tstep(key: string, symbol: Resource, title: string, desc: string,
 const STATE_CONNECTING = 0;
 const STATE_CONNECTED = 1;
 const STATE_DISCONNECTED = 2;
+/** 网络中断，原生正在自动重连（message = 第几次尝试）；成功后回 CONNECTED，message='reconnected' */
+const STATE_RECONNECTING = 3;
 
 @Component
 struct ToolButton {
@@ -200,6 +202,9 @@ struct ToolButton {
 @Component
 export struct SessionPage {
   @State statusText: string = '正在连接…';
+  /** 连接中断、原生正在自动重连：画面保留，盖一层提示，期间不接受触摸（免得点击攒着重连后乱发） */
+  @State reconnecting: boolean = false;
+  @State reconnectTry: number = 0;
   @State connected: boolean = false;
   @State keyboardShown: boolean = false;
   @State errorText: string = '';
@@ -635,6 +640,15 @@ export struct SessionPage {
   }
 
   private onWindowEvent(type: window.WindowEventType): void {
+    // 切到后台：让远端暂停推画面（省流量/电）；回前台：恢复并整屏重绘。
+    // 回前台那一下也是一次写操作，连接要是在后台被冻结期间断了，能马上发现并自动重连
+    if (this.connected) {
+      if (type === window.WindowEventType.WINDOW_HIDDEN) {
+        hmrdp.setDisplayUpdates(false);
+      } else if (type === window.WindowEventType.WINDOW_SHOWN) {
+        hmrdp.setDisplayUpdates(true);
+      }
+    }
     if (!this.isPc) {
       // 手机/平板：切出应用时系统会解除输入法绑定，本地状态跟着丢弃，
       // 回来再点「中」才会走重新 attach 那条路
@@ -1595,6 +1609,18 @@ export struct SessionPage {
   private onSessionState(state: number, message: string): void {
     if (state === STATE_CONNECTING) {
       this.statusText = '正在连接…';
+    } else if (state === STATE_RECONNECTING) {
+      if (!this.reconnecting) {
+        console.info('HMRDP 连接中断，自动重连中');
+      }
+      this.reconnecting = true;
+      this.reconnectTry = Number(message) || 1;
+      this.cancelLongPress();
+    } else if (state === STATE_CONNECTED && (this.reconnecting || message === 'reconnected')) {
+      // 自动重连成功：会话、通道、各种监听都还在，只撤掉提示
+      this.reconnecting = false;
+      console.info('HMRDP 自动重连成功');
+      promptAction.showToast({ message: '已重新连接' });
     } else if (state === STATE_CONNECTED) {
       this.connected = true;
       this.errorText = '';
@@ -1618,6 +1644,7 @@ export struct SessionPage {
       }
     } else if (state === STATE_DISCONNECTED) {
       this.connected = false;
+      this.reconnecting = false;
       this.stopKeepAlive();
       if (this.closing) {
         return;
@@ -1700,6 +1727,31 @@ export struct SessionPage {
     } else {
       this.pathStack?.pop();
     }
+  }
+
+  @Builder
+  reconnectOverlay() {
+    Column({ space: 12 }) {
+      LoadingProgress()
+        .width(40)
+        .height(40)
+        .color(Color.White)
+      Text('连接中断，正在重新连接…')
+        .fontColor(Color.White)
+        .fontSize(15)
+      if (this.reconnectTry > 1) {
+        Text(`第 ${this.reconnectTry} 次尝试`)
+          .fontColor('#B3FFFFFF')
+          .fontSize(12)
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor('#99000000')
+    .onClick(() => {
+      // 只为吃掉触摸：重连期间点在画面上的操作不该攒着发给远端
+    })
   }
 
   @Builder
@@ -1938,6 +1990,11 @@ export struct SessionPage {
           .width('100%')
           .height(SOFT_KB_H)
           .position({ left: 0, bottom: 0 })
+        }
+
+        // 盖在画面上、工具条下面：重连期间仍可点工具条的「断开」
+        if (this.connected && this.reconnecting) {
+          this.reconnectOverlay()
         }
 
         if (this.connected) {

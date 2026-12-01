@@ -1147,6 +1147,26 @@ void OnInterceptedKey(const Input_KeyEvent* keyEvent)
 // 不再用 OH_Input_AddInputEventInterceptor：该拦截器一旦注册即全局消费
 // mouse/touch/axis（回调为 null 即静默丢弃），会令鼠标点击与触摸全部失效。
 
+// setDisplayUpdates(allow: boolean) — 切到后台时让远端暂停推送画面，回前台时恢复并整屏重绘
+napi_value SetDisplayUpdates(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool allow = true;
+    if (argc >= 1)
+        napi_get_value_bool(env, args[0], &allow);
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        RdpSession* session = CurrentSession();
+        if (session)
+            session->SetDisplayUpdates(allow);
+    }
+    napi_value undefined = nullptr;
+    napi_get_undefined(env, &undefined);
+    return undefined;
+}
+
 // setTouchScreenOnly(on: boolean) — PC/2in1：触摸映射只认触摸屏来源，物理鼠标/触控板
 // 交给鼠标回调，避免同一下点击在两条路径各发一次
 napi_value SetTouchScreenOnly(napi_env env, napi_callback_info info)
@@ -1329,6 +1349,7 @@ napi_value Init(napi_env env, napi_value exports)
         { "setDesktopHotkey", nullptr, SetDesktopHotkey, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setTouchEnabled", nullptr, SetTouchEnabled, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setTouchScreenOnly", nullptr, SetTouchScreenOnly, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setDisplayUpdates", nullptr, SetDisplayUpdates, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "sendWheel", nullptr, SendWheel, nullptr, nullptr, nullptr, napi_default, nullptr },
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

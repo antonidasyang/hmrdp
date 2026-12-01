@@ -16,6 +16,7 @@
 #include <freerdp/event.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/client/cmdline.h>
+#include <freerdp/client.h>
 #include <freerdp/client/cliprdr.h>
 #include <freerdp/channels/disp.h>
 #include <freerdp/channels/cliprdr.h>
@@ -36,6 +37,10 @@
 namespace hmrdp {
 
 namespace {
+
+// 自动重连：最多尝试次数 × 每次失败后的等待 ≈ 1 分钟
+constexpr UINT32 kReconnectMaxRetries = 20;
+constexpr SSIZE_T kReconnectDelayMs = 3000;
 
 // 单调时钟毫秒（resize 去抖 / present 频率诊断用，不受系统时间调整影响）
 uint64_t NowMs()
@@ -409,6 +414,24 @@ DWORD HmVerifyChangedCertificateEx(freerdp* instance, const char* host, UINT16 p
     return SessionOf(instance->context)->RequestCertDecision(info);
 }
 
+// 自动重连每次失败后的等待；返回 -1 = 放弃（用户已断开）
+SSIZE_T HmRetryDialog(freerdp* instance, const char* what, size_t current, void* /*userarg*/)
+{
+    RdpSession* session = SessionOf(instance->context);
+    if (session->StopRequested())
+        return -1;
+    HMLOGW("自动重连 %{public}s 第 %{public}zu 次", what ? what : "", current + 1);
+    const std::string n = std::to_string(current + 1);
+    session->NotifyState(SessionState::Reconnecting, n.c_str());
+    return kReconnectDelayMs;
+}
+
+// 自动重连两次尝试之间每 10ms 调一次：用户点了断开就立刻中止
+BOOL HmReconnectWindowEvents(freerdp* instance)
+{
+    return SessionOf(instance->context)->StopRequested() ? FALSE : TRUE;
+}
+
 BOOL HmClientNew(freerdp* instance, rdpContext* context)
 {
     instance->PreConnect = HmPreConnect;
@@ -584,9 +607,10 @@ bool RdpSession::ApplySettings()
     ok = ok && freerdp_settings_set_bool(settings, FreeRDP_FastPathOutput, TRUE);
     ok = ok && freerdp_settings_set_bool(settings, FreeRDP_FastPathInput, TRUE);
 
-    // 网络级自动重连（RDP auto-reconnect cookie）
+    // 网络级自动重连（RDP auto-reconnect cookie）。手机切后台会被冻结、网络会切换，
+    // 断线很常见：多试几次（约 1 分钟），远端会话还在就能原样接回去
     ok = ok && freerdp_settings_set_bool(settings, FreeRDP_AutoReconnectionEnabled, TRUE);
-    ok = ok && freerdp_settings_set_uint32(settings, FreeRDP_AutoReconnectMaxRetries, 3);
+    ok = ok && freerdp_settings_set_uint32(settings, FreeRDP_AutoReconnectMaxRetries, kReconnectMaxRetries);
 
     return ok;
 }
@@ -609,6 +633,7 @@ bool RdpSession::Start()
     }
     reinterpret_cast<HmContext*>(context_)->session = this;
     instance_ = context_->instance;
+    instance_->RetryDialog = HmRetryDialog; // 覆盖 client common 的默认实现（它只打日志、固定 5s）
 
     if (!ApplySettings()) {
         HMLOGE("应用连接设置失败");
@@ -653,6 +678,74 @@ void RdpSession::ThreadMain()
         return;
     }
 
+    for (;;) {
+        if (RunEventLoop())
+            break; // 用户主动断开
+        if (!TryAutoReconnect())
+            break;
+    }
+
+    const UINT32 err = freerdp_get_last_error(context_);
+    freerdp_disconnect(instance_);
+    running_.store(false);
+
+    const char* text = (err != FREERDP_ERROR_SUCCESS) ? freerdp_get_last_error_string(err) : "";
+    NotifyState(SessionState::Disconnected, text ? text : "");
+}
+
+bool RdpSession::StopRequested() const
+{
+    return stopEvent_ && WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0;
+}
+
+bool RdpSession::TryAutoReconnect()
+{
+    if (StopRequested())
+        return false;
+    HMLOGW("连接中断 lastError=0x%{public}x errorInfo=0x%{public}x，尝试自动重连",
+           freerdp_get_last_error(context_), freerdp_error_info(instance_));
+    NotifyState(SessionState::Reconnecting, "1");
+    // 只在网络类断开时重连（远端注销、被别人挤下线、密码错等直接返回 FALSE）
+    if (!client_auto_reconnect_ex(instance_, HmReconnectWindowEvents)) {
+        HMLOGW("自动重连失败或不适用");
+        return false;
+    }
+    HMLOGI("自动重连成功");
+    // 重连不会再走 PostConnect，gdi 与回调都还在；状态要自己通知。
+    // 后台期间重连上的话，按当前前后台状态重新告诉远端要不要推画面
+    outputPending_.store(true);
+    NotifyState(SessionState::Connected, "reconnected");
+    return true;
+}
+
+void RdpSession::SetDisplayUpdates(bool allow)
+{
+    outputAllow_.store(allow);
+    outputPending_.store(true);
+    if (inputSignal_)
+        SetEvent(inputSignal_);
+}
+
+void RdpSession::ApplyOutputIfPending()
+{
+    if (!outputPending_.exchange(false) || !context_ || !context_->update || !context_->gdi)
+        return;
+    const bool allow = outputAllow_.load();
+    RECTANGLE_16 area = { 0, 0, static_cast<UINT16>(context_->gdi->width),
+                          static_cast<UINT16>(context_->gdi->height) };
+    const BOOL ok = IFCALLRESULT(TRUE, context_->update->SuppressOutput, context_, allow ? 1 : 0,
+                                 allow ? &area : nullptr);
+    HMLOGI("远端画面推送 %{public}s ok=%{public}d", allow ? "恢复" : "暂停", ok ? 1 : 0);
+    if (allow && context_->input) {
+        // 原地挪一下指针：远端不支持 SuppressOutput 时也保证有一次写，死连接能尽快暴露
+        freerdp_input_send_mouse_event(context_->input, PTR_FLAGS_MOVE,
+                                       static_cast<UINT16>(cursorX_.load()),
+                                       static_cast<UINT16>(cursorY_.load()));
+    }
+}
+
+bool RdpSession::RunEventLoop()
+{
     while (!freerdp_shall_disconnect_context(context_)) {
         HANDLE handles[MAXIMUM_WAIT_OBJECTS] = {};
         DWORD count = freerdp_get_event_handles(context_, handles, MAXIMUM_WAIT_OBJECTS - 2);
@@ -669,26 +762,21 @@ void RdpSession::ThreadMain()
         const DWORD status = WaitForMultipleObjects(count, handles, FALSE, waitMs);
         if (status == WAIT_FAILED)
             break;
-        if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0)
-            break;
+        if (StopRequested())
+            return true;
         DrainInput();
+        ApplyOutputIfPending();
         SendResizeIfPending();
         AdvertiseClipboardIfPending();
         if (!freerdp_check_event_handles(context_)) {
             if (freerdp_get_last_error(context_) == FREERDP_ERROR_SUCCESS)
-                HMLOGW("会话事件处理失败，断开");
+                HMLOGW("会话事件处理失败");
             break;
         }
         // 本轮所有更新处理完后合并提交一帧（避免逐 EndPaint 重复 present）
         PresentIfDirty();
     }
-
-    const UINT32 err = freerdp_get_last_error(context_);
-    freerdp_disconnect(instance_);
-    running_.store(false);
-
-    const char* text = (err != FREERDP_ERROR_SUCCESS) ? freerdp_get_last_error_string(err) : "";
-    NotifyState(SessionState::Disconnected, text ? text : "");
+    return StopRequested();
 }
 
 void RdpSession::NotifyState(SessionState state, const char* message)

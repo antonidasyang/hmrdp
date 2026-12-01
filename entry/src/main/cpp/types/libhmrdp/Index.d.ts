@@ -53,6 +53,8 @@ export const setDesktopHotkey: (mods: number, keyCode: number, onTrigger?: () =>
 export const setTouchEnabled: (enable: boolean) => void;
 /** PC/2in1：触摸映射只认触摸屏来源（物理鼠标/触控板走鼠标回调，避免双击） */
 export const setTouchScreenOnly: (on: boolean) => void;
+/** 切到后台时 false：远端暂停推送画面；回前台时 true：恢复并整屏重绘（顺带探测连接是否已断） */
+export const setDisplayUpdates: (allow: boolean) => void;
 /** 鼠标滚轮（delta 正值向上，单位为标准滚轮档） */
 export const sendWheel: (delta: number, x: number, y: number) => void;
 /** 应答证书确认：0=拒绝 1=永久接受 2=仅本次接受 */
