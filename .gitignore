@@ -26,8 +26,13 @@ build-profile.json5.bak
 third_party/src/
 third_party/build/
 third_party/dist/
-# 预编译产物体积大，默认不入库（本地由脚本重建）
-third_party/prebuilt/
+# 预编译产物：只入库链接所需的头文件和静态库（Windows 等无法跑 build_all.sh 的环境直接可用）
+third_party/prebuilt/*/*
+!third_party/prebuilt/*/include/
+!third_party/prebuilt/*/lib/
+third_party/prebuilt/*/lib/*
+!third_party/prebuilt/*/lib/*.a
+third_party/prebuilt/*/lib/libwinpr-tools3.a
 
 # ===== macOS / 编辑器 =====
 .DS_Store
